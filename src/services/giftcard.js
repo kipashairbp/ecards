@@ -116,6 +116,42 @@ function logStartupStatus() {
 }
 logStartupStatus();
 
+// ---------------------------------------------------------------------------
+// Firewall block circuit breaker.
+// disccardpromos sits behind Cloudflare. When it decides to block this
+// server (an IP block, a rate limit, a bot rule) EVERY request comes back as
+// HTTP 403 (or 429) with an HTML "Access denied / Attention required" page
+// instead of the API's JSON. Retrying thousands of times (the sync sweep makes
+// one call per applicant whenever the bulk list pull fails) only keeps the
+// block alive and floods the logs. So the first such response pauses ALL
+// disccardpromos calls for 10 minutes (doubling on each repeat, up to an hour);
+// the next call after the pause is the probe, and any success clears it. A
+// normal API error (JSON body) never trips this.
+// ---------------------------------------------------------------------------
+const edgeBlock = { until: 0, strikes: 0, info: '' };
+export function providerBlockState() {
+  const blocked = Date.now() < edgeBlock.until;
+  return { blocked, until: blocked ? edgeBlock.until : 0, info: blocked ? edgeBlock.info : '' };
+}
+export function clearProviderBlock() { edgeBlock.until = 0; edgeBlock.strikes = 0; edgeBlock.info = ''; }
+function looksLikeFirewallBlock(res, rawText) {
+  if (![403, 429].includes(res.status)) return false;
+  const ct = res.headers.get('content-type') || '';
+  return /text\/html/i.test(ct) || /^\s*(<!doctype html|<html)/i.test(rawText || '');
+}
+function describeBlock(res, rawText) {
+  const ray = res.headers.get('cf-ray');
+  const code = (rawText.match(/error code:?\s*(\d{3,4})/i) || [])[1];
+  const title = (rawText.match(/<title>\s*([^<]{1,100}?)\s*<\/title>/i) || [])[1];
+  return [`HTTP ${res.status} from disccardpromos' firewall`, res.headers.get('server') ? `(${res.headers.get('server')})` : '', code ? `error ${code}` : '', title ? `"${title}"` : '', ray ? `ray ${ray}` : ''].filter(Boolean).join(' ');
+}
+function blockedError() {
+  const until = new Date(edgeBlock.until).toISOString().slice(11, 16) + ' UTC';
+  const err = new Error(`disccardpromos is blocking requests from this server (${edgeBlock.info}). Calls to it are paused until about ${until}; this clears once disccardpromos allows this server's IP address again.`);
+  err.status = 403; err.edgeBlocked = true; err.body = {}; err.rawText = '';
+  return err;
+}
+
 // Single choke point for every real (non-mock) disccardpromos request in
 // the app — every exported function below either short-circuits in mock
 // mode before ever reaching here, or ends up here. That makes this the one
@@ -128,6 +164,7 @@ async function call(seasonId, path, opts = {}) {
   const cfg = resolveConfig(seasonId);
   if (!cfg.apiBase || !cfg.apiKey) throw new Error('disccardpromos not configured (running in mock mode; this should not be reached)');
   const method = opts.method || 'GET';
+  if (Date.now() < edgeBlock.until) throw blockedError(); // paused: no network call, no log spam
   const startedAt = Date.now();
   let res, rawText;
   try {
@@ -154,6 +191,18 @@ async function call(seasonId, path, opts = {}) {
   const durationMs = Date.now() - startedAt;
   let body;
   try { body = rawText ? JSON.parse(rawText) : {}; } catch { body = {}; }
+  if (!res.ok && looksLikeFirewallBlock(res, rawText)) {
+    edgeBlock.strikes += 1;
+    edgeBlock.info = describeBlock(res, rawText);
+    edgeBlock.until = Date.now() + Math.min(60, 10 * 2 ** (edgeBlock.strikes - 1)) * 60 * 1000;
+    console.error(`[giftcard] BLOCKED: ${edgeBlock.info} on ${method} ${path}. Pausing every disccardpromos call until ${new Date(edgeBlock.until).toISOString()} (strike ${edgeBlock.strikes}). Ask disccardpromos to allow this server's outbound IP address (Render dashboard > service > Connect > Outbound), quoting the ray id.`);
+    logApiCall(null, 'disccardpromos', {
+      method, endpoint: path, requestSummary: opts.body, statusCode: res.status, success: false,
+      responseSummary: edgeBlock.info, errorMessage: edgeBlock.info, durationMs, seasonId,
+    });
+    throw blockedError();
+  }
+  if (res.ok && edgeBlock.strikes) { console.log('[giftcard] disccardpromos is answering again — block cleared'); clearProviderBlock(); }
   if (!res.ok) {
     console.error(`[giftcard] ${method} ${path} -> ${res.status}: ${rawText.slice(0, 2000)}`);
     // body.message covers their simple-error shape; a DRF-style validation

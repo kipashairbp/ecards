@@ -413,6 +413,14 @@ export async function syncApplicantCards(orgId, applicant, index, ctx = {}) {
 // without someone having to click into each card individually. No-ops
 // instantly in mock mode.
 export async function syncAllCards(orgId) {
+  // disccardpromos' firewall is blocking this server: do nothing (and say so
+  // once) instead of making thousands of calls that are all refused — see
+  // giftcard.js's circuit breaker. The next sweep after the pause is the probe.
+  const pre = giftcard.providerBlockState();
+  if (pre.blocked) {
+    console.warn(`[cardSync] sweep skipped: disccardpromos is blocking this server (${pre.info}); paused until ${new Date(pre.until).toISOString()}`);
+    return { blocked: true, blockedUntil: pre.until, blockedInfo: pre.info, cardsChecked: 0, transactionsSynced: 0, cardsDiscovered: 0, cardsRemoved: 0, unattributed: 0, malformed: 0, failed: 0, indexPullsFailed: 0, unlinkedCustomers: 0, unlinkedTransactions: 0 };
+  }
   const applicants = db.prepare(`SELECT * FROM applicants WHERE org_id = ? AND provider_account_id IS NOT NULL AND provider_exempt = 0`).all(orgId);
   // One List Customers pull per distinct season represented here (cached —
   // almost always just the one active season in practice), instead of
@@ -441,7 +449,9 @@ export async function syncAllCards(orgId) {
   const ctx = { batch: true, knownTxnIds: new Set(db.prepare(`SELECT provider_txn_id id FROM card_transactions WHERE provider_txn_id IS NOT NULL`).all().map(r => cleanProviderId(r.id))) };
   const yieldNow = () => new Promise(resolve => setImmediate(resolve));
   let sinceYield = 0;
+  let stoppedByBlock = false;
   for (const applicant of applicants) {
+    if (giftcard.providerBlockState().blocked) { stoppedByBlock = true; break; }
     try {
       const index = await getIndex(applicant.season_id);
       const { discovered, removed, synced, unattributed: u, malformed: m, fetchFailed } = await syncApplicantCards(orgId, applicant, index, ctx);
@@ -459,6 +469,8 @@ export async function syncAllCards(orgId) {
   try { unlinked = syncUnlinkedCustomers(orgId, await Promise.all([...indexBySeason.values()])); }
   catch (e) { console.error('[cardSync] unlinked-customer pass failed:', e.message); }
   invalidateAggregates();
+  const blockNow = giftcard.providerBlockState();
+  if (stoppedByBlock || blockNow.blocked) console.warn(`[cardSync] sweep stopped early: disccardpromos is blocking this server (${blockNow.info}); resumes after ${new Date(blockNow.until).toISOString()}`);
   const cardsChecked = db.prepare(`SELECT COUNT(*) c FROM cards WHERE org_id = ? AND status IN ('assigned','activated')`).get(orgId).c;
   // When the ONE bulk list pull for a season fails, every applicant in it
   // falls back to its own live per-applicant GET — for an org with many real
@@ -469,5 +481,5 @@ export async function syncAllCards(orgId) {
   // is what makes "the total keeps climbing a little on every re-sync
   // instead of catching up in one pass" diagnosable instead of looking like
   // ordinary incremental progress.
-  return { cardsChecked, transactionsSynced: totalSynced, cardsDiscovered, cardsRemoved, unattributed, malformed, failed, indexPullsFailed, ...unlinked };
+  return { cardsChecked, transactionsSynced: totalSynced, cardsDiscovered, cardsRemoved, unattributed, malformed, failed, indexPullsFailed, ...unlinked, ...(blockNow.blocked ? { blocked: true, blockedUntil: blockNow.until, blockedInfo: blockNow.info } : {}) };
 }
