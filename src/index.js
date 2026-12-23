@@ -20,6 +20,7 @@ import { syncAllCards } from './services/cardSync.js';
 import { recheckAllApplicantDuplicates } from './services/duplicates.js';
 import { syncInboundSms, getOwnSmsNumber } from './services/sms.js';
 import { runBackup } from './services/backup.js';
+import { pruneApiCallLog } from './services/apiCallLog.js';
 import { DEFAULT_ORG_ID } from './db.js';
 
 import authRoutes from './routes/auth.js';
@@ -285,3 +286,9 @@ setTimeout(() => { syncInboundSms(DEFAULT_ORG_ID, getOwnSmsNumber(DEFAULT_ORG_ID
 const BACKUP_INTERVAL_MS = 4 * 60 * 60 * 1000;
 setInterval(() => { runBackup().catch(e => console.error('[backup] failed', e.message)); }, BACKUP_INTERVAL_MS);
 setTimeout(() => { runBackup().catch(e => console.error('[backup] failed', e.message)); }, 30 * 1000);
+// Keep the outbound-call log (Logs > API calls) bounded: 14 days / 20,000 rows.
+// Without this it grew without limit and could fill the disk — see
+// services/apiCallLog.js. Runs shortly after boot (before the first backup
+// would copy a bloated database) and then every 6 hours.
+setTimeout(() => { pruneApiCallLog().catch(e => console.error('[apiCallLog] prune failed', e.message)); }, 10 * 1000);
+setInterval(() => { pruneApiCallLog().catch(e => console.error('[apiCallLog] prune failed', e.message)); }, 6 * 60 * 60 * 1000);

@@ -11,7 +11,7 @@ export function logApiCall(orgId, provider, {
   errorMessage, durationMs, relatedEntityType, relatedEntityId, userId, seasonId,
 } = {}) {
   try {
-    const clip = (v, n = 2000) => {
+    const clip = (v, n = 600) => {
       if (v == null) return null;
       const s = typeof v === 'string' ? v : JSON.stringify(v);
       return s.length > n ? s.slice(0, n) + '…' : s;
@@ -54,4 +54,29 @@ export function getApiCallLogs(orgId, {
     userName: r.first_name ? `${r.first_name} ${r.last_name || ''}`.trim() : null,
   }));
   return { rows, total, page: +page, pageSize: +pageSize };
+}
+
+// The call log had NO retention: every outbound call (email, SMS, disccardpromos)
+// wrote a row forever, and while disccardpromos was refusing requests the sync
+// sweep wrote one row per applicant per sweep — enough to fill the 1 GB disk
+// (and every backup copy of the database with it) within about a day, which
+// takes the whole site down. Rows older than `days`, and anything beyond the
+// newest `maxRows`, are deleted, in small batches that hand control back to the
+// event loop so a big clean-up never freezes the server.
+export async function pruneApiCallLog({ days = 14, maxRows = 20000 } = {}) {
+  const BATCH = 2000;
+  const yieldNow = () => new Promise((resolve) => setImmediate(resolve));
+  let deleted = 0;
+  try {
+    const byAge = db.prepare(`DELETE FROM api_call_log WHERE id IN (SELECT id FROM api_call_log WHERE created_at < datetime('now', ?) LIMIT ${BATCH})`);
+    for (;;) { const n = byAge.run(`-${days} days`).changes; deleted += n; if (n < BATCH) break; await yieldNow(); }
+    const total = db.prepare('SELECT COUNT(*) c FROM api_call_log').get().c;
+    if (total > maxRows) {
+      const oldest = db.prepare(`DELETE FROM api_call_log WHERE id IN (SELECT id FROM api_call_log ORDER BY created_at ASC LIMIT ?)`);
+      let excess = total - maxRows;
+      while (excess > 0) { const n = oldest.run(Math.min(BATCH, excess)).changes; if (!n) break; deleted += n; excess -= n; await yieldNow(); }
+    }
+    if (deleted) console.log(`[apiCallLog] pruned ${deleted} old call-log row(s)`);
+  } catch (e) { console.error('[apiCallLog] prune failed:', e.message); }
+  return deleted;
 }
