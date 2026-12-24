@@ -68,6 +68,20 @@ export async function pruneApiCallLog({ days = 14, maxRows = 20000 } = {}) {
   const yieldNow = () => new Promise((resolve) => setImmediate(resolve));
   let deleted = 0;
   try {
+    // A table that ran away (millions of rows) would take minutes to trim a batch at a
+    // time. When it holds far more than the cap, keep the newest `maxRows` by insertion
+    // order (rowid — no sort of millions of rows), empty the table with one statement
+    // (SQLite's fast "truncate" path, which frees every page at once) and put them back.
+    const before = db.prepare('SELECT COUNT(*) c FROM api_call_log').get().c;
+    if (before > maxRows * 10) {
+      db.transaction(() => {
+        db.exec(`CREATE TEMP TABLE api_call_log_keep AS SELECT * FROM api_call_log ORDER BY rowid DESC LIMIT ${Math.floor(maxRows)}`);
+        db.exec('DELETE FROM api_call_log');
+        db.exec('INSERT INTO api_call_log SELECT * FROM api_call_log_keep');
+        db.exec('DROP TABLE api_call_log_keep');
+      })();
+      deleted += before - db.prepare('SELECT COUNT(*) c FROM api_call_log').get().c;
+    }
     const byAge = db.prepare(`DELETE FROM api_call_log WHERE id IN (SELECT id FROM api_call_log WHERE created_at < datetime('now', ?) LIMIT ${BATCH})`);
     for (;;) { const n = byAge.run(`-${days} days`).changes; deleted += n; if (n < BATCH) break; await yieldNow(); }
     const total = db.prepare('SELECT COUNT(*) c FROM api_call_log').get().c;

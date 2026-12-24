@@ -21,6 +21,7 @@ import { recheckAllApplicantDuplicates } from './services/duplicates.js';
 import { syncInboundSms, getOwnSmsNumber } from './services/sms.js';
 import { runBackup } from './services/backup.js';
 import { pruneApiCallLog } from './services/apiCallLog.js';
+import { startupMaintenance } from './services/dbMaintenance.js';
 import { DEFAULT_ORG_ID } from './db.js';
 
 import authRoutes from './routes/auth.js';
@@ -220,6 +221,8 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
+// Shrink a database bloated by the old call log BEFORE accepting requests (see services/dbMaintenance.js).
+await startupMaintenance();
 app.listen(PORT, () => console.log(`[ecards] listening on :${PORT}`));
 
 // Due-date task reminders — checked periodically (single-instance in-process
